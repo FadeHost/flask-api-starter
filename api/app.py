@@ -19,6 +19,8 @@ from .security import (
     login_is_allowed,
     register_failed_login,
     clear_login_attempts,
+    create_staff_token,
+    verify_staff_token,
 )
 
 from .licenses import (
@@ -28,6 +30,7 @@ from .licenses import (
     list_licenses,
     revoke_license,
     reset_device_binding,
+    validate_license_session,
 )
 
 
@@ -70,6 +73,42 @@ def create_app(data_dir: str | None = None) -> Flask:
 
         return wrapper
 
+    def staff_required(function):
+        @wraps(function)
+        def wrapper(*args, **kwargs):
+            authorization = request.headers.get("Authorization", "")
+            parts = authorization.split(" ", 1)
+
+            if len(parts) != 2 or parts[0].lower() != "bearer":
+                return jsonify({
+                    "ok": False,
+                    "error": "AUTHENTICATION_REQUIRED"
+                }), 401
+
+            token_payload = verify_staff_token(parts[1])
+
+            if token_payload is None:
+                return jsonify({
+                    "ok": False,
+                    "error": "INVALID_OR_EXPIRED_SESSION"
+                }), 401
+
+            validation = validate_license_session(
+                app.config["DATA_DIR"],
+                token_payload["license_id"],
+                token_payload["device_hash"]
+            )
+
+            if not validation.get("ok"):
+                return jsonify(validation), 403
+
+            g.staff = token_payload
+            g.staff_license = validation["license"]
+
+            return function(*args, **kwargs)
+
+        return wrapper
+
     def get_json_body():
         payload = request.get_json(silent=True)
         return payload if isinstance(payload, dict) else None
@@ -89,8 +128,12 @@ def create_app(data_dir: str | None = None) -> Flask:
                 "POST /api/auth/login",
                 "GET /api/auth/me",
                 "POST /api/licenses/activate",
+                "GET /api/staff/me",
+                "GET /api/licenses/validate",
                 "POST /api/owner/licenses",
                 "GET /api/owner/licenses",
+                "POST /api/owner/licenses/<id>/revoke",
+                "POST /api/owner/licenses/<id>/reset-device",
             ]
         })
 
@@ -204,7 +247,7 @@ def create_app(data_dir: str | None = None) -> Flask:
         })
 
     # ------------------------------------------------------
-    # CLIENT LICENSE ACTIVATION
+    # STAFF LICENSE ACTIVATION
     # ------------------------------------------------------
 
     @app.post("/api/licenses/activate")
@@ -217,16 +260,73 @@ def create_app(data_dir: str | None = None) -> Flask:
                 "error": "INVALID_REQUEST"
             }), 400
 
+        device_id = payload.get("device_id", "")
+
         result = activate_license(
             app.config["DATA_DIR"],
             payload.get("key", ""),
-            payload.get("device_id", "")
+            device_id
         )
 
         if not result.get("ok"):
             return jsonify(result), 400
 
+        try:
+            session_token = create_staff_token(
+                result["license"]["id"],
+                device_id
+            )
+
+        except (RuntimeError, ValueError):
+            app.logger.exception("Staff session creation failed")
+
+            return jsonify({
+                "ok": False,
+                "error": "STAFF_SESSION_CREATION_FAILED"
+            }), 500
+
+        result["session_token"] = session_token
+        result["token_type"] = "Bearer"
+        result["session_expires_in"] = 3600
+
         return jsonify(result)
+
+    # ------------------------------------------------------
+    # STAFF SESSION
+    # ------------------------------------------------------
+
+    @app.get("/api/staff/me")
+    @staff_required
+    def staff_session():
+        return jsonify({
+            "ok": True,
+            "staff": {
+                "role": "staff",
+                "license_id": g.staff_license["id"],
+                "license_type": g.staff_license["type"],
+                "license_status": g.staff_license["status"],
+                "expires_at": g.staff_license["expires_at"],
+            },
+            "expires_at": g.staff["exp"]
+        })
+
+    # ------------------------------------------------------
+    # STAFF ACCESS VALIDATION
+    # ------------------------------------------------------
+
+    @app.get("/api/licenses/validate")
+    @staff_required
+    def validate_staff_access():
+        return jsonify({
+            "ok": True,
+            "valid": True,
+            "license": {
+                "id": g.staff_license["id"],
+                "type": g.staff_license["type"],
+                "status": g.staff_license["status"],
+                "expires_at": g.staff_license["expires_at"]
+            }
+        })
 
     # ------------------------------------------------------
     # OWNER CREATE LICENSE
