@@ -5,6 +5,7 @@ import hashlib
 import secrets
 import sqlite3
 import time
+import hmac
 
 from pathlib import Path
 from typing import Any
@@ -335,3 +336,58 @@ def reset_device_binding(
         """, (license_id,))
 
     return cursor.rowcount > 0
+
+
+# ==========================================================
+# VALIDATE STAFF SESSION
+# Checks the license against the database on every request.
+# ==========================================================
+
+def validate_license_session(
+    data_dir: str | Path,
+    license_id: int,
+    device_hash: str
+) -> dict[str, Any]:
+
+    if (
+        not isinstance(license_id, int)
+        or isinstance(license_id, bool)
+        or license_id <= 0
+    ):
+        return {"ok": False, "error": "INVALID_LICENSE"}
+
+    if not isinstance(device_hash, str) or len(device_hash) != 64:
+        return {"ok": False, "error": "INVALID_DEVICE_ID"}
+
+    now = int(time.time())
+
+    with get_connection(data_dir) as connection:
+        row = connection.execute("""
+            SELECT *
+            FROM licenses
+            WHERE id = ?
+        """, (license_id,)).fetchone()
+
+    if row is None:
+        return {"ok": False, "error": "LICENSE_NOT_FOUND"}
+
+    if row["status"] != "active":
+        return {"ok": False, "error": "LICENSE_REVOKED"}
+
+    if (
+        row["expires_at"] is not None
+        and row["expires_at"] <= now
+    ):
+        return {"ok": False, "error": "LICENSE_EXPIRED"}
+
+    if row["device_hash"] is None:
+        return {"ok": False, "error": "LICENSE_NOT_ACTIVATED"}
+
+    if not hmac.compare_digest(row["device_hash"], device_hash):
+        return {"ok": False, "error": "DEVICE_MISMATCH"}
+
+    return {
+        "ok": True,
+        "license": _license_result(row)
+    }
+
