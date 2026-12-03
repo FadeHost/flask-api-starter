@@ -273,3 +273,118 @@ def verify_access_token(token: str) -> dict[str, Any] | None:
         json.JSONDecodeError
     ):
         return None
+
+
+# ==========================================================
+# STAFF SESSIONS - LICENSE BASED
+# ==========================================================
+
+def create_staff_token(license_id: int, device_id: str) -> str:
+    """Create a signed session token for a licensed Staff device."""
+    secret = os.environ.get("SECRET_KEY", "")
+
+    if len(secret) < 32:
+        raise RuntimeError("SECRET_KEY is missing or too short.")
+
+    if not isinstance(license_id, int) or license_id <= 0:
+        raise ValueError("Invalid license ID.")
+
+    if not isinstance(device_id, str) or not device_id:
+        raise ValueError("Invalid device ID.")
+
+    now = int(time.time())
+    device_hash = hashlib.sha256(
+        device_id.encode("utf-8")
+    ).hexdigest()
+
+    payload = {
+        "sub": f"license:{license_id}",
+        "role": "staff",
+        "license_id": license_id,
+        "device_hash": device_hash,
+        "iat": now,
+        "exp": now + TOKEN_LIFETIME
+    }
+
+    encoded_payload = _encode_base64(
+        json.dumps(
+            payload,
+            separators=(",", ":")
+        ).encode("utf-8")
+    )
+
+    signature = hmac.new(
+        secret.encode("utf-8"),
+        encoded_payload.encode("ascii"),
+        hashlib.sha256
+    ).digest()
+
+    return encoded_payload + "." + _encode_base64(signature)
+
+
+def verify_staff_token(token: str) -> dict[str, Any] | None:
+    """Verify a Staff session token without accepting Owner tokens."""
+    secret = os.environ.get("SECRET_KEY", "")
+
+    if len(secret) < 32 or not isinstance(token, str):
+        return None
+
+    try:
+        encoded_payload, encoded_signature = token.split(".", 1)
+
+        expected_signature = hmac.new(
+            secret.encode("utf-8"),
+            encoded_payload.encode("ascii"),
+            hashlib.sha256
+        ).digest()
+
+        supplied_signature = _decode_base64(encoded_signature)
+
+        if not hmac.compare_digest(
+            expected_signature,
+            supplied_signature
+        ):
+            return None
+
+        payload = json.loads(
+            _decode_base64(encoded_payload).decode("utf-8")
+        )
+
+        if payload.get("role") != "staff":
+            return None
+
+        license_id = payload.get("license_id")
+
+        if (
+            not isinstance(license_id, int)
+            or isinstance(license_id, bool)
+            or license_id <= 0
+        ):
+            return None
+
+        if payload.get("sub") != f"license:{license_id}":
+            return None
+
+        if not isinstance(payload.get("device_hash"), str):
+            return None
+
+        if len(payload["device_hash"]) != 64:
+            return None
+
+        if not isinstance(payload.get("exp"), int):
+            return None
+
+        if payload["exp"] <= int(time.time()):
+            return None
+
+        return payload
+
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        UnicodeDecodeError,
+        json.JSONDecodeError
+    ):
+        return None
+
