@@ -71,9 +71,7 @@ def _validate_device_id(device_id: str) -> bool:
     )
 
 
-def _license_result(
-    row: sqlite3.Row
-) -> dict[str, Any]:
+def _license_result(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "type": row["license_type"],
@@ -87,8 +85,6 @@ def _license_result(
 
 # ==========================================================
 # CREATE LICENSE
-# Owner authorization will be enforced by the API routes.
-# The plaintext key is returned only once.
 # ==========================================================
 
 def create_license(
@@ -97,10 +93,10 @@ def create_license(
     created_by: str
 ) -> dict[str, Any]:
 
-    if license_type not in LICENSE_DURATIONS:
+    if not isinstance(license_type, str) or license_type not in LICENSE_DURATIONS:
         raise ValueError("Invalid license type.")
 
-    if not created_by or len(created_by) > 100:
+    if not isinstance(created_by, str) or not created_by or len(created_by) > 100:
         raise ValueError("Invalid creator.")
 
     raw_key = "L9-" + secrets.token_urlsafe(32)
@@ -144,7 +140,8 @@ def create_license(
 
 # ==========================================================
 # ACTIVATE LICENSE
-# The expiration countdown starts on first activation.
+# Expiration starts on first activation.
+# Resetting the device never extends expiration.
 # ==========================================================
 
 def activate_license(
@@ -153,13 +150,18 @@ def activate_license(
     device_id: str
 ) -> dict[str, Any]:
 
-    if not isinstance(license_key, str) or not 20 <= len(license_key) <= 100:
+    if not isinstance(license_key, str):
+        return {"ok": False, "error": "INVALID_LICENSE"}
+
+    license_key = license_key.strip()
+
+    if not 20 <= len(license_key) <= 100:
         return {"ok": False, "error": "INVALID_LICENSE"}
 
     if not _validate_device_id(device_id):
         return {"ok": False, "error": "INVALID_DEVICE_ID"}
 
-    key_hash = _hash_value(license_key.strip())
+    key_hash = _hash_value(license_key)
     device_hash = _hash_value(device_id)
     now = int(time.time())
 
@@ -182,7 +184,11 @@ def activate_license(
             connection.rollback()
             return {"ok": False, "error": "LICENSE_REVOKED"}
 
-        # First activation: bind device and start countdown.
+        # --------------------------------------------------
+        # FIRST ACTIVATION
+        # Bind the device and start the expiration countdown.
+        # --------------------------------------------------
+
         if row["activated_at"] is None:
             duration = row["duration_seconds"]
 
@@ -198,18 +204,20 @@ def activate_license(
                     expires_at = ?,
                     device_hash = ?
                 WHERE id = ?
-            """, (now, expires_at, device_hash, row["id"]))
+            """, (
+                now,
+                expires_at,
+                device_hash,
+                row["id"]
+            ))
+
+        # --------------------------------------------------
+        # EXISTING LICENSE
+        # Preserve original expiration and enforce binding.
+        # --------------------------------------------------
 
         else:
-            # Existing license: enforce device binding.
-            if row["device_hash"] != device_hash:
-                connection.rollback()
-                return {
-                    "ok": False,
-                    "error": "DEVICE_MISMATCH"
-                }
-
-            # Check expiration.
+            # Always check expiration first.
             if (
                 row["expires_at"] is not None
                 and row["expires_at"] <= now
@@ -218,6 +226,26 @@ def activate_license(
                 return {
                     "ok": False,
                     "error": "LICENSE_EXPIRED"
+                }
+
+            # Owner reset the device binding.
+            # Allow exactly this activation to bind a new device.
+            if row["device_hash"] is None:
+                connection.execute("""
+                    UPDATE licenses
+                    SET device_hash = ?
+                    WHERE id = ?
+                """, (
+                    device_hash,
+                    row["id"]
+                ))
+
+            # A different device is not allowed without a reset.
+            elif row["device_hash"] != device_hash:
+                connection.rollback()
+                return {
+                    "ok": False,
+                    "error": "DEVICE_MISMATCH"
                 }
 
         connection.commit()
@@ -243,7 +271,6 @@ def activate_license(
 
 # ==========================================================
 # LIST LICENSES
-# Owner authorization will be enforced by the API routes.
 # ==========================================================
 
 def list_licenses(
