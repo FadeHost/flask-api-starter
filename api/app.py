@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import sqlite3
-
 from functools import wraps
 
 from flask import Flask, jsonify, request, g
@@ -25,9 +24,14 @@ from .security import (
 )
 
 from .inspections import (
-    initialize_inspection_database, create_inspection,
-    redeem_inspection_code, append_inspection_event,
-    list_inspections, get_inspection_events,
+    initialize_inspection_database,
+    create_inspection,
+    create_owner_inspection,
+    redeem_inspection_code,
+    append_inspection_event,
+    list_inspections,
+    list_owner_inspections,
+    get_inspection_events,
 )
 
 from .licenses import (
@@ -142,6 +146,13 @@ def create_app(data_dir: str | None = None) -> Flask:
                 "GET /api/owner/licenses",
                 "POST /api/owner/licenses/<id>/revoke",
                 "POST /api/owner/licenses/<id>/reset-device",
+                "POST /api/staff/inspections",
+                "GET /api/staff/inspections",
+                "POST /api/owner/inspections",
+                "GET /api/owner/inspections",
+                "POST /api/inspections/redeem",
+                "POST /api/inspections/<id>/events",
+                "GET /api/inspections/<id>/events",
             ]
         })
 
@@ -471,72 +482,181 @@ def create_app(data_dir: str | None = None) -> Flask:
             app.config["DATA_DIR"],
             int(g.staff_license["id"])
         )
-        return jsonify({"ok": True, "inspection": result}), 201
-
-    @app.post("/api/inspections/redeem")
-    def inspection_redeem():
-        payload = get_json_body() or {}
-        result = redeem_inspection_code(
-            app.config["DATA_DIR"],
-            payload.get("code", ""),
-            payload.get("consent") is True,
-        )
-        if result is None:
-            return jsonify({"ok": False, "error": "INVALID_OR_EXPIRED_CODE_OR_CONSENT"}), 400
-        return jsonify({"ok": True, **result})
-
-    @app.post("/api/inspections/<int:inspection_id>/events")
-    def inspection_event(inspection_id):
-        payload = get_json_body() or {}
-        ok, reason = append_inspection_event(
-            app.config["DATA_DIR"], inspection_id,
-            payload.get("session_token", ""),
-            payload.get("sequence"), payload.get("type", ""),
-            payload.get("payload", {}),
-        )
-        if not ok:
-            return jsonify({"ok": False, "error": reason}), 409 if reason == "SEQUENCE_MISMATCH" else 400
-        return jsonify({"ok": True})
+        return jsonify({
+            "ok": True,
+            "inspection": result
+        }), 201
 
     @app.get("/api/staff/inspections")
     @staff_required
     def staff_list_inspections():
+        try:
+            limit = int(request.args.get("limit", "100"))
+        except (TypeError, ValueError):
+            return jsonify({
+                "ok": False,
+                "error": "INVALID_LIMIT"
+            }), 400
+
         rows = list_inspections(
             app.config["DATA_DIR"],
             int(g.staff_license["id"]),
-            request.args.get("limit", 100),
+            limit
         )
-        return jsonify({"ok": True, "inspections": rows})
+
+        return jsonify({
+            "ok": True,
+            "inspections": rows
+        })
+
+    @app.post("/api/owner/inspections")
+    @owner_required
+    def owner_create_inspection():
+        result = create_owner_inspection(
+            app.config["DATA_DIR"],
+            g.owner["sub"]
+        )
+
+        return jsonify({
+            "ok": True,
+            "inspection": result
+        }), 201
 
     @app.get("/api/owner/inspections")
     @owner_required
     def owner_list_inspections():
-        rows = list_inspections(
-            app.config["DATA_DIR"], None,
-            request.args.get("limit", 100),
+        try:
+            limit = int(request.args.get("limit", "100"))
+        except (TypeError, ValueError):
+            return jsonify({
+                "ok": False,
+                "error": "INVALID_LIMIT"
+            }), 400
+
+        rows = list_owner_inspections(
+            app.config["DATA_DIR"],
+            g.owner["sub"],
+            limit
         )
-        return jsonify({"ok": True, "inspections": rows})
+
+        return jsonify({
+            "ok": True,
+            "inspections": rows
+        })
+
+    @app.post("/api/inspections/redeem")
+    def inspection_redeem():
+        payload = get_json_body() or {}
+
+        result = redeem_inspection_code(
+            app.config["DATA_DIR"],
+            payload.get("code", ""),
+            payload.get("consent") is True
+        )
+
+        if result is None:
+            return jsonify({
+                "ok": False,
+                "error": "INVALID_OR_EXPIRED_CODE_OR_CONSENT"
+            }), 400
+
+        return jsonify({
+            "ok": True,
+            **result
+        })
+
+    @app.post("/api/inspections/<int:inspection_id>/events")
+    def inspection_event(inspection_id):
+        payload = get_json_body() or {}
+
+        ok, reason = append_inspection_event(
+            app.config["DATA_DIR"],
+            inspection_id,
+            payload.get("session_token", ""),
+            payload.get("sequence"),
+            payload.get("type", ""),
+            payload.get("payload", {})
+        )
+
+        if not ok:
+            status_code = (
+                409 if reason == "SEQUENCE_MISMATCH"
+                else 400
+            )
+
+            return jsonify({
+                "ok": False,
+                "error": reason
+            }), status_code
+
+        return jsonify({"ok": True})
 
     @app.get("/api/inspections/<int:inspection_id>/events")
     def inspection_events(inspection_id):
-        # Access is restricted to authenticated Owner or owning Staff.
         authorization = request.headers.get("Authorization", "")
         parts = authorization.split(" ", 1)
+
         if len(parts) != 2 or parts[0].lower() != "bearer":
-            return jsonify({"ok": False, "error": "AUTHENTICATION_REQUIRED"}), 401
-        owner = verify_access_token(parts[1])
-        staff = verify_staff_token(parts[1])
+            return jsonify({
+                "ok": False,
+                "error": "AUTHENTICATION_REQUIRED"
+            }), 401
+
+        token = parts[1]
+
+        owner = verify_access_token(token)
+        staff = verify_staff_token(token)
+
         if owner is None and staff is None:
-            return jsonify({"ok": False, "error": "INVALID_OR_EXPIRED_TOKEN"}), 401
+            return jsonify({
+                "ok": False,
+                "error": "INVALID_OR_EXPIRED_TOKEN"
+            }), 401
+
         with get_connection(app.config["DATA_DIR"]) as db:
-            row = db.execute("SELECT staff_license_id FROM inspections WHERE id=?", (inspection_id,)).fetchone()
+            row = db.execute("""
+                SELECT staff_license_id, owner_username
+                FROM inspections
+                WHERE id = ?
+            """, (inspection_id,)).fetchone()
+
         if row is None:
-            return jsonify({"ok": False, "error": "INSPECTION_NOT_FOUND"}), 404
-        if staff is not None:
-            validation = validate_license_session(app.config["DATA_DIR"], staff["license_id"], staff["device_hash"])
-            if not validation.get("ok") or int(row["staff_license_id"]) != int(staff["license_id"]):
-                return jsonify({"ok": False, "error": "FORBIDDEN"}), 403
-        return jsonify({"ok": True, "events": get_inspection_events(app.config["DATA_DIR"], inspection_id)})
+            return jsonify({
+                "ok": False,
+                "error": "INSPECTION_NOT_FOUND"
+            }), 404
+
+        if owner is not None:
+            if row["owner_username"] != owner.get("sub"):
+                return jsonify({
+                    "ok": False,
+                    "error": "FORBIDDEN"
+                }), 403
+
+        elif staff is not None:
+            validation = validate_license_session(
+                app.config["DATA_DIR"],
+                staff["license_id"],
+                staff["device_hash"]
+            )
+
+            if (
+                not validation.get("ok")
+                or row["owner_username"] is not None
+                or int(row["staff_license_id"]) != int(staff["license_id"])
+            ):
+                return jsonify({
+                    "ok": False,
+                    "error": "FORBIDDEN"
+                }), 403
+
+        return jsonify({
+            "ok": True,
+            "events": get_inspection_events(
+                app.config["DATA_DIR"],
+                inspection_id
+            )
+        })
 
     # ------------------------------------------------------
     # ERROR HANDLERS
