@@ -4,11 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import sqlite3
 import time
+
 from pathlib import Path
 from typing import Any
 
 from .security import get_connection
+
 
 CODE_TTL = 15 * 60
 SESSION_TTL = 4 * 60 * 60
@@ -28,18 +31,18 @@ ALLOWED_EVENTS = {
 }
 
 
-def _hash(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+# ==========================================================
+# DATABASE
+# ==========================================================
 
-
-def initialize_inspection_database(data_dir: str | Path):
+def initialize_inspection_database(data_dir: str | Path) -> None:
     with get_connection(data_dir) as db:
 
         db.execute("""
             CREATE TABLE IF NOT EXISTS inspections (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                staff_license_id INTEGER,
-                owner_id TEXT,
+                staff_license_id INTEGER NOT NULL DEFAULT 0,
+                owner_username TEXT,
                 code_hash TEXT,
                 code_expires_at INTEGER,
                 session_token_hash TEXT,
@@ -52,6 +55,7 @@ def initialize_inspection_database(data_dir: str | Path):
             )
         """)
 
+        # Migración segura para instalaciones anteriores.
         columns = {
             row["name"]
             for row in db.execute(
@@ -59,9 +63,9 @@ def initialize_inspection_database(data_dir: str | Path):
             ).fetchall()
         }
 
-        if "owner_id" not in columns:
+        if "owner_username" not in columns:
             db.execute(
-                "ALTER TABLE inspections ADD COLUMN owner_id TEXT"
+                "ALTER TABLE inspections ADD COLUMN owner_username TEXT"
             )
 
         db.execute("""
@@ -85,7 +89,7 @@ def initialize_inspection_database(data_dir: str | Path):
 
         db.execute("""
             CREATE INDEX IF NOT EXISTS idx_inspections_owner
-            ON inspections(owner_id, created_at DESC)
+            ON inspections(owner_username, created_at DESC)
         """)
 
         db.execute("""
@@ -94,66 +98,150 @@ def initialize_inspection_database(data_dir: str | Path):
         """)
 
 
-def _create(data_dir, staff_license_id=None, owner_id=None):
+# ==========================================================
+# HELPERS
+# ==========================================================
+
+def _hash(value: str) -> str:
+    return hashlib.sha256(
+        value.encode("utf-8")
+    ).hexdigest()
+
+
+def _inspection_dict(row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "staff_license_id": row["staff_license_id"],
+        "owner_username": row["owner_username"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "last_sequence": row["last_sequence"],
+    }
+
+
+# ==========================================================
+# CREATE INSPECTIONS
+# ==========================================================
+
+def create_inspection(
+    data_dir: str | Path,
+    staff_license_id: int
+) -> dict[str, Any]:
+    """
+    Crea un expediente propiedad de una licencia Staff.
+    Se conserva esta función para compatibilidad.
+    """
 
     now = int(time.time())
 
-    code = "-".join(
+    raw_code = "-".join(
         secrets.token_hex(2).upper()
         for _ in range(3)
     )
 
     with get_connection(data_dir) as db:
 
-        cur = db.execute("""
+        cursor = db.execute("""
             INSERT INTO inspections (
                 staff_license_id,
-                owner_id,
+                owner_username,
                 code_hash,
                 code_expires_at,
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, NULL, ?, ?, ?, ?)
         """, (
-            staff_license_id,
-            owner_id,
-            _hash(code),
+            int(staff_license_id),
+            _hash(raw_code),
             now + CODE_TTL,
             now,
-            now
+            now,
         ))
 
-        inspection_id = cur.lastrowid
+        inspection_id = cursor.lastrowid
 
     return {
         "id": inspection_id,
-        "code": code,
+        "code": raw_code,
         "expires_in": CODE_TTL,
-        "status": "created"
+        "status": "created",
+        "owner_type": "staff",
     }
 
 
-def create_inspection(data_dir, staff_license_id):
-    return _create(
-        data_dir,
-        staff_license_id=int(staff_license_id)
+def create_owner_inspection(
+    data_dir: str | Path,
+    owner_username: str
+) -> dict[str, Any]:
+    """
+    Crea un expediente propiedad exclusiva del Owner autenticado.
+    """
+
+    if not isinstance(owner_username, str) or not owner_username.strip():
+        raise ValueError("INVALID_OWNER")
+
+    owner_username = owner_username.strip()
+
+    now = int(time.time())
+
+    raw_code = "-".join(
+        secrets.token_hex(2).upper()
+        for _ in range(3)
     )
 
+    with get_connection(data_dir) as db:
 
-def create_owner_inspection(data_dir, owner_id):
-    return _create(
-        data_dir,
-        owner_id=str(owner_id)
-    )
+        cursor = db.execute("""
+            INSERT INTO inspections (
+                staff_license_id,
+                owner_username,
+                code_hash,
+                code_expires_at,
+                created_at,
+                updated_at
+            )
+            VALUES (0, ?, ?, ?, ?, ?)
+        """, (
+            owner_username,
+            _hash(raw_code),
+            now + CODE_TTL,
+            now,
+            now,
+        ))
+
+        inspection_id = cursor.lastrowid
+
+    return {
+        "id": inspection_id,
+        "code": raw_code,
+        "expires_in": CODE_TTL,
+        "status": "created",
+        "owner_type": "owner",
+    }
 
 
-def redeem_inspection_code(data_dir, code, consent):
+# ==========================================================
+# REDEEM CODE
+# ==========================================================
+
+def redeem_inspection_code(
+    data_dir: str | Path,
+    code: str,
+    consent: bool
+) -> dict[str, Any] | None:
 
     if not consent or not isinstance(code, str):
         return None
 
+    code = code.strip().upper()
+
+    if not code:
+        return None
+
     now = int(time.time())
+
     session = secrets.token_urlsafe(36)
 
     with get_connection(data_dir) as db:
@@ -161,61 +249,72 @@ def redeem_inspection_code(data_dir, code, consent):
         row = db.execute("""
             SELECT *
             FROM inspections
-            WHERE code_hash=?
-              AND code_expires_at>=?
-              AND status='created'
+            WHERE code_hash = ?
+              AND code_expires_at >= ?
+              AND status = 'created'
         """, (
-            _hash(code.strip().upper()),
-            now
+            _hash(code),
+            now,
         )).fetchone()
 
         if row is None:
             return None
 
-        updated = db.execute("""
+        cursor = db.execute("""
             UPDATE inspections
-            SET code_hash=NULL,
-                code_expires_at=NULL,
-                session_token_hash=?,
-                session_expires_at=?,
-                status='running',
-                consent_at=?,
-                updated_at=?
-            WHERE id=? AND status='created'
+            SET
+                code_hash = NULL,
+                code_expires_at = NULL,
+                session_token_hash = ?,
+                session_expires_at = ?,
+                status = 'running',
+                consent_at = ?,
+                updated_at = ?
+            WHERE id = ?
+              AND status = 'created'
         """, (
             _hash(session),
             now + SESSION_TTL,
             now,
             now,
-            row["id"]
+            row["id"],
         ))
 
-        if updated.rowcount != 1:
+        if cursor.rowcount != 1:
             return None
 
         return {
             "inspection_id": row["id"],
             "session_token": session,
-            "expires_in": SESSION_TTL
+            "expires_in": SESSION_TTL,
         }
 
 
-def _clean_payload(payload: Any) -> dict:
+# ==========================================================
+# EVENT PAYLOAD FILTER
+# ==========================================================
+
+def _clean_payload(payload: Any) -> dict[str, Any]:
 
     if not isinstance(payload, dict):
         return {}
 
-    clean = {}
+    clean: dict[str, Any] = {}
 
-    for key in (
+    scalar_fields = {
         "message",
         "progress",
         "status",
         "module",
         "finding_count",
         "error_count",
-        "engine_version"
-    ):
+        "engine_version",
+    }
+
+    for key in scalar_fields:
+
+        if key not in payload:
+            continue
 
         value = payload.get(key)
 
@@ -226,14 +325,7 @@ def _clean_payload(payload: Any) -> dict:
 
             clean[key] = value
 
-    progress = clean.get("progress")
-
-    if isinstance(progress, (int, float)):
-        clean["progress"] = max(
-            0,
-            min(100, progress)
-        )
-
+    # Resumen de clasificación.
     summary = payload.get("summary")
 
     if isinstance(summary, dict):
@@ -245,6 +337,7 @@ def _clean_payload(payload: Any) -> dict:
             and isinstance(value, (int, float))
         }
 
+    # Hallazgo individual.
     finding = payload.get("finding")
 
     if isinstance(finding, dict):
@@ -274,23 +367,39 @@ def _clean_payload(payload: Any) -> dict:
                 )[:30],
             }
 
+    if "progress" in clean:
+
+        if isinstance(clean["progress"], (int, float)):
+
+            clean["progress"] = max(
+                0,
+                min(100, clean["progress"])
+            )
+
     return clean
 
 
+# ==========================================================
+# APPEND EVENT
+# ==========================================================
+
 def append_inspection_event(
-    data_dir,
-    inspection_id,
-    session_token,
-    sequence,
-    event_type,
-    payload
-):
+    data_dir: str | Path,
+    inspection_id: int,
+    session_token: str,
+    sequence: int,
+    event_type: str,
+    payload: Any,
+) -> tuple[bool, str]:
 
     if event_type not in ALLOWED_EVENTS:
         return False, "INVALID_EVENT_TYPE"
 
     if not isinstance(sequence, int) or sequence < 1:
         return False, "INVALID_SEQUENCE"
+
+    if not isinstance(session_token, str) or not session_token:
+        return False, "INVALID_SESSION"
 
     now = int(time.time())
 
@@ -299,17 +408,24 @@ def append_inspection_event(
         row = db.execute("""
             SELECT *
             FROM inspections
-            WHERE id=?
-        """, (inspection_id,)).fetchone()
+            WHERE id = ?
+        """, (
+            inspection_id,
+        )).fetchone()
 
-        if (
-            row is None
-            or not row["session_token_hash"]
-            or row["session_token_hash"] != _hash(
-                str(session_token)
-            )
-        ):
+        if row is None:
             return False, "INVALID_SESSION"
+
+        stored_hash = row["session_token_hash"]
+
+        if not stored_hash:
+            return False, "INVALID_SESSION"
+
+        if stored_hash != _hash(session_token):
+            return False, "INVALID_SESSION"
+
+        if row["session_expires_at"] is None:
+            return False, "SESSION_EXPIRED"
 
         if row["session_expires_at"] < now:
             return False, "SESSION_EXPIRED"
@@ -320,11 +436,15 @@ def append_inspection_event(
         count = db.execute("""
             SELECT COUNT(*)
             FROM inspection_events
-            WHERE inspection_id=?
-        """, (inspection_id,)).fetchone()[0]
+            WHERE inspection_id = ?
+        """, (
+            inspection_id,
+        )).fetchone()[0]
 
         if count >= MAX_EVENTS:
             return False, "EVENT_LIMIT_REACHED"
+
+        clean_payload = _clean_payload(payload)
 
         db.execute("""
             INSERT INTO inspection_events (
@@ -340,114 +460,187 @@ def append_inspection_event(
             sequence,
             event_type,
             json.dumps(
-                _clean_payload(payload),
+                clean_payload,
                 ensure_ascii=False
             ),
-            now
+            now,
         ))
 
         status = row["status"]
 
-        if event_type in {
-            "scan_completed",
-            "scan_cancelled",
-            "scan_error"
-        }:
+        if event_type == "scan_completed":
+            status = "completed"
 
-            status = {
-                "scan_completed": "completed",
-                "scan_cancelled": "cancelled",
-                "scan_error": "error"
-            }[event_type]
+        elif event_type == "scan_cancelled":
+            status = "cancelled"
+
+        elif event_type == "scan_error":
+            status = "error"
 
         db.execute("""
             UPDATE inspections
-            SET last_sequence=?,
-                updated_at=?,
-                status=?
-            WHERE id=?
+            SET
+                last_sequence = ?,
+                updated_at = ?,
+                status = ?
+            WHERE id = ?
         """, (
             sequence,
             now,
             status,
-            inspection_id
+            inspection_id,
         ))
 
     return True, "OK"
 
 
+# ==========================================================
+# LIST STAFF INSPECTIONS
+# ==========================================================
+
 def list_inspections(
-    data_dir,
-    staff_license_id=None,
-    owner_id=None,
-    limit=100
-):
+    data_dir: str | Path,
+    staff_license_id: int | None = None,
+    limit: int = 100
+) -> list[dict[str, Any]]:
 
-    limit = max(1, min(int(limit), 200))
+    limit = max(
+        1,
+        min(int(limit), 200)
+    )
 
-    with get_connection(data_dir) as db:
-
-        if owner_id is not None:
-
-            rows = db.execute("""
-                SELECT *
-                FROM inspections
-                WHERE owner_id=?
-                ORDER BY created_at DESC
-                LIMIT ?
-            """, (
-                str(owner_id),
-                limit
-            )).fetchall()
-
-        elif staff_license_id is not None:
-
-            rows = db.execute("""
-                SELECT *
-                FROM inspections
-                WHERE staff_license_id=?
-                ORDER BY created_at DESC
-                LIMIT ?
-            """, (
-                int(staff_license_id),
-                limit
-            )).fetchall()
-
-        else:
-            return []
-
-    return [
-        {
-            "id": row["id"],
-            "staff_license_id": row["staff_license_id"],
-            "owner_id": row["owner_id"],
-            "status": row["status"],
-            "consent": row["consent_at"] is not None,
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-            "last_sequence": row["last_sequence"]
-        }
-        for row in rows
-    ]
-
-
-def get_inspection_events(data_dir, inspection_id):
+    if staff_license_id is None:
+        return []
 
     with get_connection(data_dir) as db:
 
         rows = db.execute("""
-            SELECT sequence, event_type, payload_json, created_at
-            FROM inspection_events
-            WHERE inspection_id=?
-            ORDER BY sequence
-        """, (inspection_id,)).fetchall()
+            SELECT *
+            FROM inspections
+            WHERE staff_license_id = ?
+              AND owner_username IS NULL
+            ORDER BY created_at DESC
+            LIMIT ?
+        """, (
+            int(staff_license_id),
+            limit,
+        )).fetchall()
 
     return [
-        {
-            "sequence": row["sequence"],
-            "type": row["event_type"],
-            "payload": json.loads(row["payload_json"]),
-            "created_at": row["created_at"]
-        }
+        _inspection_dict(row)
         for row in rows
     ]
+
+
+# ==========================================================
+# LIST OWNER INSPECTIONS
+# ==========================================================
+
+def list_owner_inspections(
+    data_dir: str | Path,
+    owner_username: str,
+    limit: int = 100
+) -> list[dict[str, Any]]:
+
+    limit = max(
+        1,
+        min(int(limit), 200)
+    )
+
+    if not isinstance(owner_username, str) or not owner_username.strip():
+        return []
+
+    owner_username = owner_username.strip()
+
+    with get_connection(data_dir) as db:
+
+        rows = db.execute("""
+            SELECT *
+            FROM inspections
+            WHERE owner_username = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+        """, (
+            owner_username,
+            limit,
+        )).fetchall()
+
+    return [
+        _inspection_dict(row)
+        for row in rows
+    ]
+
+
+# ==========================================================
+# INSPECTION OWNERSHIP
+# ==========================================================
+
+def get_inspection_owner(
+    data_dir: str | Path,
+    inspection_id: int
+) -> dict[str, Any] | None:
+
+    with get_connection(data_dir) as db:
+
+        row = db.execute("""
+            SELECT
+                id,
+                staff_license_id,
+                owner_username
+            FROM inspections
+            WHERE id = ?
+        """, (
+            inspection_id,
+        )).fetchone()
+
+    if row is None:
+        return None
+
+    return {
+        "id": row["id"],
+        "staff_license_id": row["staff_license_id"],
+        "owner_username": row["owner_username"],
+    }
+
+
+# ==========================================================
+# GET EVENTS
+# ==========================================================
+
+def get_inspection_events(
+    data_dir: str | Path,
+    inspection_id: int
+) -> list[dict[str, Any]]:
+
+    with get_connection(data_dir) as db:
+
+        rows = db.execute("""
+            SELECT
+                sequence,
+                event_type,
+                payload_json,
+                created_at
+            FROM inspection_events
+            WHERE inspection_id = ?
+            ORDER BY sequence
+        """, (
+            inspection_id,
+        )).fetchall()
+
+    events = []
+
+    for row in rows:
+
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            payload = {}
+
+        events.append({
+            "sequence": row["sequence"],
+            "type": row["event_type"],
+            "payload": payload,
+            "created_at": row["created_at"],
+        })
+
+    return events
